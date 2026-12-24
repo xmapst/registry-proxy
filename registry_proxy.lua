@@ -11,7 +11,6 @@
 --
 -- 对外暴露：
 --   init_worker()    init_worker_by_lua_block         http
---   root_redirect()  access_by_lua_block              = /
 --   route()          access_by_lua_block              = /v2/ , ^~ /v2/
 --   fix_response()   header_filter_by_lua_block       = /v2/ , ^~ /v2/
 --   auth()           content_by_lua_block             = /v2/auth
@@ -28,76 +27,18 @@ local _M = {}
 local SERVICE = "docker-proxy"
 
 -- ------------------------------------------------------------
--- 1) 仓库路由表：subdomain -> 上游仓库
---    对应 server_name 正则 ~^(?<subdomain>.+)\.example\.com$ 捕获出来的 $subdomain
---    default_prefix：仓库名不含 "/" 时自动补的前缀（仅 Docker Hub 有此隐式规则）
---    新增仓库只需要在这里加一行，鉴权方式运行时自动探测，无需额外配置
+-- 1) 仓库路由参数（由 nginx.conf 中的 map 设置）
 -- ------------------------------------------------------------
-local REGISTRIES = {
-    ["docker"] = {
-        upstream       = "registry-1.docker.io",
-        default_prefix = "library/",
-    },
-    ["ghcr"] = {
-        upstream = "ghcr.io",
-    },
-    ["quay"] = {
-        upstream = "quay.io",
-    },
-    ["k8s"] = {
-        upstream = "registry.k8s.io",
-    },
-    ["mcr"] = {
-        upstream = "mcr.microsoft.com",
-    },
-    ["elastic"] = {
-        upstream = "docker.elastic.co",
-    },
-    ["nvcr"] = {
-        upstream = "nvcr.io",
-    },
-    ["cr"] = {
-        upstream       = "registry-1.docker.io",
-        default_prefix = "library/",
-    },
-    -- 按需继续添加：
-    -- ["gcr"] = { upstream = "gcr.io" },
-}
+local function registry_config()
+    local upstream = ngx.var.default_registry_host
+    if not upstream or upstream == "" then return nil end
 
--- `cr.example.com/<registry>/...` 的路径选择器。只接受明确列出的上游，
--- 未命中时保持 Docker Hub 默认路由，不把任意路径第一段当作目标主机
--- （否则代理会退化成任意主机的 SSRF 中继）。
-local CR_SELECTORS = {
-    ["ghcr.io"]           = { upstream = "ghcr.io" },
-    ["quay.io"]           = { upstream = "quay.io" },
-    ["registry.k8s.io"]   = { upstream = "registry.k8s.io" },
-    ["mcr.microsoft.com"] = { upstream = "mcr.microsoft.com" },
-    ["docker.elastic.co"] = { upstream = "docker.elastic.co" },
-    ["nvcr.io"]           = { upstream = "nvcr.io" },
-}
-
--- 未知 subdomain 时回给客户端的路由表，同时描述 cr 统一入口的选择器。
-local routes_json_cache
-local function routes_json()
-    if not routes_json_cache then
-        local routes = {}
-        for sub, conf in pairs(REGISTRIES) do
-            routes[sub] = "https://" .. conf.upstream
-        end
-        local selectors = {}
-        for selector, conf in pairs(CR_SELECTORS) do
-            selectors[selector] = "https://" .. conf.upstream
-        end
-        routes_json_cache = cjson.encode({
-            routes = routes,
-            unified = {
-                subdomain = "cr",
-                default = "https://" .. REGISTRIES.cr.upstream,
-                selectors = selectors,
-            },
-        })
-    end
-    return routes_json_cache
+    local prefix = ngx.var.default_image_prefix
+    return {
+        upstream = upstream,
+        default_image_prefix = prefix ~= "" and prefix or nil,
+        allowed_path_registries = ngx.var.allowed_path_registries or "",
+    }
 end
 
 -- 直接把响应写完并结束请求。
@@ -281,10 +222,17 @@ end
 local DISCOVERY_TTL      = 3600
 local DISCOVERY_FAIL_TTL = 30    -- 负缓存，避免上游抖动时每请求都发起 5s 探测
 
-local function discover(upstream_host)
-    local dict = ngx.shared.auth_discovery
+local function challenge_parameter(challenge, name)
+    -- GCR 的 service 不带引号，SUSE、Oracle 的 service 可以包含空格。
+    local pattern = "[%s,]" .. name .. "%s*=%s*"
+    return challenge:match(pattern .. '"([^"]*)"')
+        or challenge:match(pattern .. "([^,%s]+)")
+end
 
-    local cached = dict:get(upstream_host)
+local function discover(upstream_host)
+    local discovery_cache = ngx.shared.auth_discovery_cache
+
+    local cached = discovery_cache:get(upstream_host)
     if cached then
         if cached == "NOAUTH" then
             return { no_auth = true }
@@ -299,7 +247,7 @@ local function discover(upstream_host)
     end
 
     local function fail(msg)
-        dict:set(upstream_host, "FAIL:" .. msg, DISCOVERY_FAIL_TTL)
+        discovery_cache:set(upstream_host, "FAIL:" .. msg, DISCOVERY_FAIL_TTL)
         return nil, msg
     end
 
@@ -330,23 +278,32 @@ local function discover(upstream_host)
     httpc:set_keepalive(10000, 50)
 
     if res.status == 200 then
-        dict:set(upstream_host, "NOAUTH", DISCOVERY_TTL)
+        discovery_cache:set(upstream_host, "NOAUTH", DISCOVERY_TTL)
         return { no_auth = true }
     end
 
-    local challenge = res.headers["Www-Authenticate"] or res.headers["www-authenticate"]
+    local challenges = res.headers["Www-Authenticate"] or res.headers["www-authenticate"]
+    if type(challenges) == "string" then challenges = { challenges } end
+    local challenge
+    for _, value in ipairs(challenges or {}) do
+        if value:lower():match("^bearer%s") then
+            challenge = value
+            break
+        end
+    end
     if not challenge then
-        return fail("no WWW-Authenticate header, status=" .. tostring(res.status))
+        return fail("no Bearer challenge, status=" .. tostring(res.status))
     end
 
-    local realm   = challenge:match('realm="([^"]+)"')
-    local service = challenge:match('service="([^"]+)"')
-    if not realm then
+    local realm   = challenge_parameter(challenge, "realm")
+    local service = challenge_parameter(challenge, "service")
+    local scope   = challenge_parameter(challenge, "scope")
+    if not realm or realm == "" then
         return fail("cannot parse realm from challenge: " .. challenge)
     end
 
-    local data = { realm = realm, service = service }
-    dict:set(upstream_host, cjson.encode(data), DISCOVERY_TTL)
+    local data = { realm = realm, service = service, scope = scope }
+    discovery_cache:set(upstream_host, cjson.encode(data), DISCOVERY_TTL)
     return data
 end
 
@@ -374,28 +331,29 @@ local function split_repo(path)
 end
 
 local function apply_library_prefix(path, conf)
-    if not conf.default_prefix then return path end
+    if not conf.default_image_prefix then return path end
     local repo = split_repo(path)
     if not repo or repo == "" or repo:find("/", 1, true) then
         return path
     end
     -- /v2/nginx/manifests/latest -> /v2/library/nginx/manifests/latest
-    return "/v2/" .. conf.default_prefix .. path:sub(5)
+    return "/v2/" .. conf.default_image_prefix .. path:sub(5)
 end
 
--- cr 统一入口的路径选择器解析。repo 是 /v2/ 之后的仓库名，
+-- 统一入口的路径选择器解析。repo 是 /v2/ 之后的仓库名，
 -- 例如 "ghcr.io/owner/image" 或 "library/nginx"。
--- 命中时返回（目标配置, 选择器字符串）；未命中返回 nil，
--- 调用方沿用该 subdomain 自身的默认配置（即 Docker Hub）。
+-- 仅允许配置中明确列出的上游，未命中则使用该虚拟主机的默认仓库。
 -- route() 从 URL path 取 repo，auth() 从 token scope 取 repo，
--- 两边必须调用同一个函数，否则 token 会由错误的 realm/service 签发。
-local function cr_select(sub, repo)
-    if sub ~= "cr" or type(repo) ~= "string" then return nil end
+-- 两边使用相同的选择器规则，保证 token 由对应上游签发。
+local function select_registry(conf, repo)
+    if not repo then return nil end
     local seg = repo:match("^([^/]+)/")
     if not seg then return nil end
-    local target = CR_SELECTORS[seg]
-    if not target then return nil end
-    return target, seg
+    for upstream in conf.allowed_path_registries:gmatch("%S+") do
+        if upstream == seg then
+            return { upstream = upstream }, seg
+        end
+    end
 end
 
 -- ------------------------------------------------------------
@@ -406,22 +364,12 @@ function _M.init_worker()
     ngx.log(ngx.NOTICE, "[init] registry proxy worker initialized")
 end
 
--- location = /
--- registry subdomain -> 301 /v2/ ；其他 subdomain 直接返回，
--- 让 phase 继续走到 index 模块，回落静态站点（不影响 /api/* 等）
-function _M.root_redirect()
-    if REGISTRIES[ngx.var.subdomain] then
-        return ngx.redirect("https://" .. ngx.var.host .. "/v2/", 301)
-    end
-end
-
 -- location = /v2/ 与 ^~ /v2/ 的 access 阶段
 function _M.route()
-    local sub  = ngx.var.subdomain
-    local conf = REGISTRIES[sub]
+    local conf = registry_config()
     if not conf then
-        ngx.log(ngx.WARN, "[route] unknown registry subdomain: ", tostring(sub))
-        return respond_json(404, routes_json())
+        ngx.log(ngx.ERR, "[route] missing registry upstream: ", ngx.var.host)
+        return respond_registry_error(500, "UNKNOWN", "registry upstream is not configured")
     end
 
     -- 用原始 request_uri，不用已解码的 ngx.var.uri
@@ -431,24 +379,19 @@ function _M.route()
         path, qs = raw, nil
     end
 
-    -- cr 统一入口：按仓库名第一段选择真实上游，并把选择器从 path 里剥掉。
-    -- 未命中选择器则沿用默认（Docker Hub），不会把任意第一段当上游主机。
-    if sub == "cr" then
-        local target, seg = cr_select(sub, split_repo(path))
-        if target then
-            conf = target
-            -- "/v2/ghcr.io/owner/img/manifests/tag" -> "/v2/owner/img/manifests/tag"
-            -- 必须在 apply_library_prefix 之前剥离，避免 library/ 插到选择器上。
-            path = "/v2/" .. path:sub(5 + #seg + 1)
-        end
+    -- 统一入口：按仓库名第一段选择真实上游，并把选择器从 path 里剥掉。
+    local target, seg = select_registry(conf, split_repo(path))
+    if target then
+        conf = target
+        -- "/v2/ghcr.io/owner/img/manifests/tag" -> "/v2/owner/img/manifests/tag"
+        -- 必须在 apply_library_prefix 之前剥离，避免 library/ 插到选择器上。
+        path = "/v2/" .. path:sub(5 + #seg + 1)
     end
 
     path = apply_library_prefix(path, conf)
 
     ngx.var.upstream_url = "https://" .. conf.upstream .. path
                            .. ((qs and qs ~= "") and ("?" .. qs) or "")
-    -- 供 fix_response() 判断 Location 是否指向我们刚路由的上游
-    ngx.var.reg_upstream = conf.upstream
 
     -- 注意：这里【完全不碰】Authorization，也不设 Host。
     -- Host 由 proxy_pass 完整 URL 求值出的 $proxy_host 决定。
@@ -472,11 +415,11 @@ end
 
 -- location = /v2/auth —— token 中转
 function _M.auth()
-    local sub        = ngx.var.subdomain
-    local entry_conf = REGISTRIES[sub]
-    local conf       = entry_conf
+    local entry_conf = registry_config()
+    local conf = entry_conf
     if not conf then
-        return respond_json(404, routes_json())
+        ngx.log(ngx.ERR, "[auth] missing registry upstream: ", ngx.var.host)
+        return respond_registry_error(500, "UNKNOWN", "registry upstream is not configured")
     end
 
     -- scope 必须用 get_uri_args() 取【已解码】的值。
@@ -494,7 +437,7 @@ function _M.auth()
     end
 
     -- scope 可以出现多次（跨仓库 blob mount），get_uri_args 对重复 key 返回 table。
-    -- cr 入口必须从每个 repository scope 选上游并剥离 selector；若一个请求横跨
+    -- 统一入口必须从每个 repository scope 选上游并剥离 selector；若一个请求横跨
     -- 不同 Registry，则没有单一 token endpoint 可正确处理，直接返回明确错误。
     local scope = args.scope
     if scope ~= nil then
@@ -507,7 +450,7 @@ function _M.auth()
                 local name, action = s:match("^repository:(.+):([^:]+)$")
                 if name and action then
                     local scope_conf = entry_conf
-                    local target, seg = cr_select(sub, name)
+                    local target, seg = select_registry(entry_conf, name)
                     if target then
                         scope_conf = target
                         name = name:sub(#seg + 2)
@@ -522,8 +465,8 @@ function _M.auth()
 
                     -- repository:nginx:pull -> repository:library/nginx:pull
                     -- action 部分泛化匹配，不写死 pull（还有 pull,push / delete）。
-                    if conf.default_prefix and not name:find("/", 1, true) then
-                        name = conf.default_prefix .. name
+                    if conf.default_image_prefix and not name:find("/", 1, true) then
+                        name = conf.default_image_prefix .. name
                     end
                     s = "repository:" .. name .. ":" .. action
                 end
@@ -537,7 +480,7 @@ function _M.auth()
         -- scope 解析不出来就【省略】该参数，不发 scope=null
     end
 
-    -- scope-less 请求使用 subdomain 的默认上游；带 scope 的 cr 请求使用上面解析出的上游。
+    -- scope-less 请求使用虚拟主机的默认上游；带 scope 的请求使用上面解析出的上游。
     local info, derr = discover(conf.upstream)
     if not info then
         ngx.log(ngx.ERR, "[auth] discover failed upstream=", conf.upstream, " err=", derr)
@@ -553,6 +496,11 @@ function _M.auth()
     -- service 用探测到的值覆盖客户端传来的
     if info.service and info.service ~= "" then
         query.service = info.service
+    end
+    -- ECR Public 等仓库的 /v2/ challenge 会提供默认 scope（例如 aws）。
+    -- 客户端未提供仓库 scope 时使用该默认值；已有仓库 scope 始终优先。
+    if not query.scope and info.scope and info.scope ~= "" then
+        query.scope = info.scope
     end
 
     local realm_host, realm_path = info.realm:match("^https?://([^/]+)(/.*)$")
